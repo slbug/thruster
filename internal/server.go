@@ -24,6 +24,190 @@ import (
 	"golang.org/x/net/idna"
 )
 
+type TLSProvider interface {
+	HTTPHandler(h http.Handler) http.Handler
+	TLSConfig() *tls.Config
+}
+
+type LocalTLSProvider struct {
+	config *Config
+}
+
+func NewLocalTLSProvider(config *Config) *LocalTLSProvider {
+	return &LocalTLSProvider{config: config}
+}
+
+func (p *LocalTLSProvider) HTTPHandler(h http.Handler) http.Handler {
+	return h
+}
+
+func (p *LocalTLSProvider) TLSConfig() *tls.Config {
+	return &tls.Config{
+		GetCertificate: p.getCertificate,
+	}
+}
+
+func (p *LocalTLSProvider) getCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+	name := hello.ServerName
+	if name == "" {
+		return nil, errors.New("thruster_local_tls: missing server name")
+	}
+
+	name, err := idna.Lookup.ToASCII(name)
+	if err != nil {
+		return nil, errors.New("thruster/local_tls: server name contains invalid character")
+	}
+
+	keyUsage := x509.KeyUsageDigitalSignature
+	keyUsage |= x509.KeyUsageKeyEncipherment
+
+	serialNumber, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	if err != nil {
+		return nil, err
+	}
+
+	template := x509.Certificate{
+		SerialNumber: serialNumber,
+		Subject: pkix.Name{
+			Organization: []string{"Thruster Local"},
+		},
+		NotBefore:             time.Now(),
+		NotAfter:              time.Now().Add(365 * 10 * 24 * time.Hour),
+		KeyUsage:              keyUsage,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+	}
+
+	if ip := net.ParseIP(name); ip != nil {
+		template.IPAddresses = append(template.IPAddresses, ip)
+	} else {
+		template.DNSNames = append(template.DNSNames, name)
+	}
+
+	authority, err := p.getAuthority()
+	if err != nil {
+		return nil, err
+	}
+
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		return nil, err
+	}
+
+	authcert, err := x509.ParseCertificate(authority.Certificate[0])
+	if err != nil {
+		return nil, err
+	}
+
+	derBytes, err := x509.CreateCertificate(rand.Reader, &template, authcert, &priv.PublicKey, authority.PrivateKey)
+	if err != nil {
+		return nil, err
+	}
+
+	cert := &tls.Certificate{
+		Certificate: [][]byte{authority.Certificate[0], derBytes},
+		PrivateKey:  authority.PrivateKey,
+	}
+
+	return cert, nil
+}
+
+func (p *LocalTLSProvider) getAuthority() (*tls.Certificate, error) {
+	cert, err := tls.LoadX509KeyPair(fmt.Sprintf("%s/authority.crt", p.config.StoragePath), fmt.Sprintf("%s/authority.pem", p.config.StoragePath))
+	if err == nil {
+		return &cert, nil
+	}
+
+	err = os.MkdirAll(p.config.StoragePath, 0750)
+
+	keyUsage := x509.KeyUsageDigitalSignature
+	keyUsage |= x509.KeyUsageKeyEncipherment
+	keyUsage |= x509.KeyUsageCertSign
+
+	serialNumber, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	if err != nil {
+		return nil, err
+	}
+
+	template := x509.Certificate{
+		SerialNumber: serialNumber,
+		Subject: pkix.Name{
+			Organization: []string{"Thruster Local CA"},
+		},
+		NotBefore:             time.Now(),
+		NotAfter:              time.Now().Add(365 * 10 * 24 * time.Hour),
+		KeyUsage:              keyUsage,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		return nil, err
+	}
+
+	derBytes, err := x509.CreateCertificate(rand.Reader, &template, &template, &priv.PublicKey, priv)
+	if err != nil {
+		return nil, err
+	}
+
+	certOut, err := os.Create(fmt.Sprintf("%s/authority.crt", p.config.StoragePath))
+	if err != nil {
+		return nil, err
+	}
+
+	if err := pem.Encode(certOut, &pem.Block{Type: "CERTIFICATE", Bytes: derBytes}); err != nil {
+		return nil, err
+	}
+
+	if err := certOut.Close(); err != nil {
+		return nil, err
+	}
+
+	keyOut, err := os.Create(fmt.Sprintf("%s/authority.pem", p.config.StoragePath))
+	if err != nil {
+		return nil, err
+	}
+
+	privBytes, err := x509.MarshalPKCS8PrivateKey(priv)
+
+	if err != nil {
+		return nil, err
+	}
+
+	if err := pem.Encode(keyOut, &pem.Block{Type: "PRIVATE KEY", Bytes: privBytes}); err != nil {
+		return nil, err
+	}
+
+	if err := keyOut.Close(); err != nil {
+		return nil, err
+	}
+
+	cer := tls.Certificate{
+		Certificate: [][]byte{derBytes},
+		PrivateKey:  priv,
+	}
+
+	return &cer, nil
+}
+
+type ACMETLSProvider struct {
+	manager *autocert.Manager
+}
+
+func NewACMETLSProvider(manager *autocert.Manager) *ACMETLSProvider {
+	return &ACMETLSProvider{manager: manager}
+}
+
+func (p *ACMETLSProvider) HTTPHandler(h http.Handler) http.Handler {
+	return p.manager.HTTPHandler(h)
+}
+
+func (p *ACMETLSProvider) TLSConfig() *tls.Config {
+	return p.manager.TLSConfig()
+}
+
 type Server struct {
 	config      *Config
 	handler     http.Handler
@@ -43,19 +227,20 @@ func (s *Server) Start() error {
 	httpsAddress := fmt.Sprintf(":%d", s.config.HttpsPort)
 
 	if s.config.HasTLS() {
-		manager := s.certManager()
-
-		s.httpServer = s.defaultHttpServer(httpAddress)
-		s.httpServer.Handler = manager.HTTPHandler(http.HandlerFunc(httpRedirectHandler))
-
-		s.httpsServer = s.defaultHttpServer(httpsAddress)
-
+		var tlsProvider TLSProvider
+		
 		if s.config.TLSLocal {
-			s.httpsServer.TLSConfig = s.localTLSConfig()
+			tlsProvider = NewLocalTLSProvider(s.config)
 		} else {
-			s.httpsServer.TLSConfig = manager.TLSConfig()
+			manager := s.certManager()
+			tlsProvider = NewACMETLSProvider(manager)
 		}
 
+		s.httpServer = s.defaultHttpServer(httpAddress)
+		s.httpServer.Handler = tlsProvider.HTTPHandler(http.HandlerFunc(httpRedirectHandler))
+
+		s.httpsServer = s.defaultHttpServer(httpsAddress)
+		s.httpsServer.TLSConfig = tlsProvider.TLSConfig()
 		s.httpsServer.Handler = s.handler
 
 		httpListener, err := net.Listen("tcp", httpAddress)
@@ -119,161 +304,6 @@ func (s *Server) certManager() *autocert.Manager {
 		HostPolicy:             autocert.HostWhitelist(s.config.TLSDomains...),
 		Prompt:                 autocert.AcceptTOS,
 	}
-}
-
-func (s *Server) localTLSConfig() *tls.Config {
-	return &tls.Config{
-		GetCertificate: s.getLocalCertificate,
-		NextProtos: []string{
-			"h2", "http/1.1", // enable HTTP/2
-		},
-	}
-}
-
-func (s *Server) getLocalCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
-	name := hello.ServerName
-	if name == "" {
-		return nil, errors.New("thruster_local_tls: missing server name")
-	}
-
-	name, err := idna.Lookup.ToASCII(name)
-	if err != nil {
-		return nil, errors.New("thruster/local_tls: server name contains invalid character")
-	}
-
-	keyUsage := x509.KeyUsageDigitalSignature
-	keyUsage |= x509.KeyUsageKeyEncipherment
-
-	serialNumber, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
-	if err != nil {
-		return nil, err
-	}
-
-	template := x509.Certificate{
-		SerialNumber: serialNumber,
-		Subject: pkix.Name{
-			Organization: []string{"Thruster Local"},
-		},
-		NotBefore:             time.Now(),
-		NotAfter:              time.Now().Add(365 * 10 * 24 * time.Hour),
-		KeyUsage:              keyUsage,
-		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		BasicConstraintsValid: true,
-	}
-
-	if ip := net.ParseIP(name); ip != nil {
-		template.IPAddresses = append(template.IPAddresses, ip)
-	} else {
-		template.DNSNames = append(template.DNSNames, name)
-	}
-
-	authority, err := s.getLocalAuthority()
-	if err != nil {
-		return nil, err
-	}
-
-	priv, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		return nil, err
-	}
-
-	authcert, err := x509.ParseCertificate(authority.Certificate[0])
-	if err != nil {
-		return nil, err
-	}
-
-	derBytes, err := x509.CreateCertificate(rand.Reader, &template, authcert, &priv.PublicKey, authority.PrivateKey)
-	if err != nil {
-		return nil, err
-	}
-
-	cert := &tls.Certificate{
-		Certificate: [][]byte{authority.Certificate[0], derBytes},
-		PrivateKey:  authority.PrivateKey,
-	}
-
-	return cert, nil
-}
-
-func (s *Server) getLocalAuthority() (*tls.Certificate, error) {
-
-	cert, err := tls.LoadX509KeyPair(fmt.Sprintf("%s/authority.crt", s.config.StoragePath), fmt.Sprintf("%s/authority.pem", s.config.StoragePath))
-	if err == nil {
-		return &cert, nil
-	}
-
-	err = os.MkdirAll(s.config.StoragePath, 0750)
-
-	keyUsage := x509.KeyUsageDigitalSignature
-	keyUsage |= x509.KeyUsageKeyEncipherment
-	keyUsage |= x509.KeyUsageCertSign
-
-	serialNumber, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
-	if err != nil {
-		return nil, err
-	}
-
-	template := x509.Certificate{
-		SerialNumber: serialNumber,
-		Subject: pkix.Name{
-			Organization: []string{"Thruster Local CA"},
-		},
-		NotBefore:             time.Now(),
-		NotAfter:              time.Now().Add(365 * 10 * 24 * time.Hour),
-		KeyUsage:              keyUsage,
-		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		BasicConstraintsValid: true,
-		IsCA:                  true,
-	}
-
-	priv, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		return nil, err
-	}
-
-	derBytes, err := x509.CreateCertificate(rand.Reader, &template, &template, &priv.PublicKey, priv)
-	if err != nil {
-		return nil, err
-	}
-
-	certOut, err := os.Create(fmt.Sprintf("%s/authority.crt", s.config.StoragePath))
-	if err != nil {
-		return nil, err
-	}
-
-	if err := pem.Encode(certOut, &pem.Block{Type: "CERTIFICATE", Bytes: derBytes}); err != nil {
-		return nil, err
-	}
-
-	if err := certOut.Close(); err != nil {
-		return nil, err
-	}
-
-	keyOut, err := os.Create(fmt.Sprintf("%s/authority.pem", s.config.StoragePath))
-	if err != nil {
-		return nil, err
-	}
-
-	privBytes, err := x509.MarshalPKCS8PrivateKey(priv)
-
-	if err != nil {
-		return nil, err
-	}
-
-	if err := pem.Encode(keyOut, &pem.Block{Type: "PRIVATE KEY", Bytes: privBytes}); err != nil {
-		return nil, err
-	}
-
-	if err := keyOut.Close(); err != nil {
-		return nil, err
-	}
-
-	cer := tls.Certificate{
-		Certificate: [][]byte{derBytes},
-		PrivateKey:  priv,
-	}
-
-	return &cer, nil
 }
 
 func (s *Server) externalAccountBinding() *acme.ExternalAccountBinding {
